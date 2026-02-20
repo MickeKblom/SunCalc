@@ -1,6 +1,6 @@
 """
 Sun Trajectory Calculator
-Plots the sun's elevation angle throughout the day for a given location and date.
+Plots the sun's elevation angle throughout the day for multiple locations.
 Supports city search with automatic timezone/DST handling.
 
 Run: python sun_trajectory.py
@@ -11,10 +11,19 @@ from tkinter import ttk, messagebox
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
 import os
+
+# Colors for multiple cities
+CITY_COLORS = [
+    '#FF6B00',  # Orange
+    '#2196F3',  # Blue
+    '#4CAF50',  # Green
+    '#E91E63',  # Pink
+    '#9C27B0',  # Purple
+]
 
 
 def load_cities():
@@ -26,27 +35,12 @@ def load_cities():
 
 
 def solar_declination(day_of_year: int) -> float:
-    """
-    Calculate the solar declination angle in degrees.
-    
-    The declination is the angle between the sun and the celestial equator.
-    It varies from -23.45° (winter solstice) to +23.45° (summer solstice).
-    """
+    """Calculate the solar declination angle in degrees."""
     return -23.45 * np.cos(np.radians(360 / 365 * (day_of_year + 10)))
 
 
 def sun_elevation(latitude: float, declination: float, hour: float) -> float:
-    """
-    Calculate the sun's elevation angle above the horizon.
-    
-    Args:
-        latitude: Observer's latitude in degrees (-90 to 90)
-        declination: Solar declination in degrees
-        hour: Solar time in hours (0-24, where 12 is solar noon)
-    
-    Returns:
-        Sun elevation angle in degrees (negative means below horizon)
-    """
+    """Calculate the sun's elevation angle above the horizon."""
     lat_rad = np.radians(latitude)
     dec_rad = np.radians(declination)
     hour_angle = np.radians(15 * (hour - 12))
@@ -56,195 +50,282 @@ def sun_elevation(latitude: float, declination: float, hour: float) -> float:
         np.cos(lat_rad) * np.cos(dec_rad) * np.cos(hour_angle)
     )
     sin_elevation = np.clip(sin_elevation, -1, 1)
-    
     return np.degrees(np.arcsin(sin_elevation))
 
 
 def calculate_solar_noon_offset(longitude: float, timezone: str, date: datetime) -> float:
-    """
-    Calculate how many hours after midnight (local time) solar noon occurs.
-    
-    Solar noon is when the sun crosses the local meridian.
-    This depends on longitude and the timezone offset (including DST).
-    
-    Args:
-        longitude: Longitude in degrees (positive = East)
-        timezone: IANA timezone string (e.g., "Europe/Amsterdam")
-        date: Date for the calculation (needed for DST)
-    
-    Returns:
-        Hour of solar noon in local time
-    """
-    # Get the UTC offset for this timezone on this date
+    """Calculate hour of solar noon in local time."""
     tz = ZoneInfo(timezone)
     local_noon = datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)
     utc_offset_hours = local_noon.utcoffset().total_seconds() / 3600
-    
-    # Solar noon in UTC occurs at 12:00 - (longitude / 15) hours
-    # Because Earth rotates 15° per hour, and positive longitude is East
     solar_noon_utc = 12.0 - (longitude / 15.0)
-    
-    # Convert to local time
     solar_noon_local = solar_noon_utc + utc_offset_hours
     
-    # Normalize to 0-24 range
     while solar_noon_local < 0:
         solar_noon_local += 24
     while solar_noon_local >= 24:
         solar_noon_local -= 24
-    
     return solar_noon_local
 
 
-def plot_sun_trajectory(latitude: float, longitude: float, timezone: str, 
-                        date: datetime, city_name: str, fig, ax) -> None:
+def plot_multi_city(city_slots, date: datetime, fig, ax, day_only: bool = False) -> None:
     """
-    Plot the sun's elevation angle throughout the day in local time.
+    Plot sun trajectories for multiple cities.
+    Each city's curve is shifted based on its timezone offset relative to the first city.
+    
+    Args:
+        city_slots: List of city data dicts with 'enabled', 'lat', 'lon', 'tz', 'name'
+        date: Date for calculation
+        day_only: If True, only show sun above horizon
     """
     ax.clear()
     
-    # Check if selected date is today (in the target timezone)
-    tz = ZoneInfo(timezone)
-    now_in_tz = datetime.now(tz)
-    is_today = (date.year == now_in_tz.year and 
-                date.month == now_in_tz.month and 
-                date.day == now_in_tz.day)
+    # Get enabled cities
+    enabled_cities = [c for c in city_slots if c.get('enabled') and c.get('name')]
+    
+    if not enabled_cities:
+        ax.text(0.5, 0.5, 'No cities selected.\nDouble-click a city to add it.', 
+                transform=ax.transAxes, ha='center', va='center', fontsize=14)
+        ax.set_xlim(0, 24)
+        ax.set_ylim(-90, 90) if not day_only else ax.set_ylim(0, 90)
+        fig.tight_layout()
+        return
     
     day_of_year = date.timetuple().tm_yday
     declination = solar_declination(day_of_year)
     
-    # Calculate when solar noon occurs in local time
-    solar_noon_local = calculate_solar_noon_offset(longitude, timezone, date)
+    # Use first city as reference for time axis
+    ref_city = enabled_cities[0]
+    ref_tz = ZoneInfo(ref_city['tz'])
+    ref_dt = datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=ref_tz)
+    ref_utc_offset = ref_dt.utcoffset().total_seconds() / 3600
     
-    # Generate local time points (every minute)
-    local_hours = np.linspace(0, 24, 1441)
+    now_in_ref = datetime.now(ref_tz)
+    is_today = (date.year == now_in_ref.year and 
+                date.month == now_in_ref.month and 
+                date.day == now_in_ref.day)
     
-    # Convert local time to solar time
-    # Solar time = local time - (solar_noon_local - 12)
-    solar_hours = local_hours - (solar_noon_local - 12)
+    current_hour_ref = now_in_ref.hour + now_in_ref.minute / 60.0 + now_in_ref.second / 3600.0
     
-    # Calculate elevation for each time point
-    elevations = sun_elevation(latitude, declination, solar_hours)
-    
-    # Find max elevation and when it occurs
-    max_elevation = np.max(elevations)
-    noon_idx = np.argmax(elevations)
-    actual_solar_noon = local_hours[noon_idx]
-    
-    # Find sunrise and sunset
-    above_horizon = elevations > 0
-    if np.any(above_horizon) and np.any(~above_horizon):
-        transitions = np.diff(above_horizon.astype(int))
-        sunrise_indices = np.where(transitions == 1)[0]
-        sunset_indices = np.where(transitions == -1)[0]
-        
-        if len(sunrise_indices) > 0:
-            sunrise_hour = local_hours[sunrise_indices[0] + 1]
-        else:
-            sunrise_hour = None
-            
-        if len(sunset_indices) > 0:
-            sunset_hour = local_hours[sunset_indices[0]]
-        else:
-            sunset_hour = None
-            
-        if sunrise_hour is not None and sunset_hour is not None:
-            if sunset_hour > sunrise_hour:
-                daylight_hours = sunset_hour - sunrise_hour
-            else:
-                daylight_hours = (24 - sunrise_hour) + sunset_hour
-        else:
-            daylight_hours = None
-    elif np.all(above_horizon):
-        sunrise_hour = sunset_hour = None
-        daylight_hours = 24.0
-    else:
-        sunrise_hour = sunset_hour = daylight_hours = 0.0
-    
-    # Plot
-    ax.plot(local_hours, elevations, 'orange', linewidth=2.5, label='Sun Elevation')
-    ax.fill_between(local_hours, 0, elevations, where=(elevations > 0), 
-                    alpha=0.3, color='yellow', label='Daylight')
-    ax.fill_between(local_hours, 0, elevations, where=(elevations <= 0), 
-                    alpha=0.2, color='darkblue', label='Night')
-    ax.axhline(y=0, color='gray', linestyle='--', linewidth=1, label='Horizon')
-    
-    # Mark solar noon
-    ax.scatter([actual_solar_noon], [max_elevation], color='red', s=100, zorder=5)
-    ax.annotate(f'Solar Noon\n{max_elevation:.1f}°', 
-                xy=(actual_solar_noon, max_elevation), 
-                xytext=(actual_solar_noon + 0.8, max_elevation - 5),
-                fontsize=9, ha='left')
-    
-    # Mark current time with sun symbol if viewing today
-    current_hour = None
-    current_elevation = None
+    # Determine view window (in reference city's local time) - exactly 24 hours
     if is_today:
-        current_hour = now_in_tz.hour + now_in_tz.minute / 60.0
-        # Find the elevation at current time
-        current_solar_hour = current_hour - (solar_noon_local - 12)
-        current_elevation = sun_elevation(latitude, declination, current_solar_hour)
-        
-        # Draw sun marker (yellow circle with rays)
-        ax.scatter([current_hour], [current_elevation], 
-                   color='gold', s=200, zorder=10, edgecolors='orange', linewidths=2,
-                   marker='o', label='Now')
-        # Add sun rays effect
-        ax.scatter([current_hour], [current_elevation], 
-                   color='yellow', s=400, zorder=9, alpha=0.3, marker='o')
-        
-        # Annotate with current time
-        time_str = now_in_tz.strftime('%H:%M')
-        ax.annotate(f'Now: {time_str}\n{current_elevation:.1f}°', 
-                    xy=(current_hour, current_elevation),
-                    xytext=(current_hour + 0.5, current_elevation + 8),
-                    fontsize=9, ha='left', fontweight='bold',
-                    bbox=dict(boxstyle='round,pad=0.3', facecolor='gold', alpha=0.7))
-    tz_abbr = datetime(date.year, date.month, date.day, 12, tzinfo=tz).strftime('%Z')
+        # Center slightly left of current time (6h behind, 18h ahead)
+        view_start = current_hour_ref - 6
+        view_end = view_start + 24  # Exactly 24 hours wide
+    else:
+        view_start = 0
+        view_end = 24
     
-    # Configure axes
-    ax.set_xlim(0, 24)
-    ax.set_xticks(range(0, 25, 2))
-    ax.set_xticklabels([f'{h:02d}:00' for h in range(0, 25, 2)])
-    ax.set_xlabel(f'Local Time ({tz_abbr})', fontsize=11)
-    ax.set_ylabel('Sun Elevation (degrees)', fontsize=11)
+    # Plot horizon line
+    ax.axhline(y=0, color='#444444', linestyle='-', linewidth=2, label='Horizon', zorder=1)
+    
+    # Plot each city
+    info_lines = [f'Date: {date.strftime("%B %d, %Y")}', f'Declination: {declination:.1f}°', '']
+    
+    for i, city_data in enumerate(enabled_cities):
+        color = CITY_COLORS[i % len(CITY_COLORS)]
+        lat = city_data['lat']
+        lon = city_data['lon']
+        tz_str = city_data['tz']
+        name = city_data['name']
+        
+        # Get this city's timezone offset
+        city_tz = ZoneInfo(tz_str)
+        city_dt = datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=city_tz)
+        city_utc_offset = city_dt.utcoffset().total_seconds() / 3600
+        
+        # Time offset from reference city (positive = ahead of reference)
+        tz_offset = city_utc_offset - ref_utc_offset
+        
+        # Generate time points in THIS CITY's local time (extended range for full coverage)
+        city_local_hours = np.linspace(-24, 48, 4321)
+        
+        # Convert to reference city's time for plotting
+        # If city is 6 hours ahead, when it's 12:00 there, it's 06:00 at reference
+        ref_hours_for_plot = city_local_hours - tz_offset
+        
+        # Calculate solar noon in city's local time
+        solar_noon_local = calculate_solar_noon_offset(lon, tz_str, date)
+        
+        # Calculate elevation based on city's solar time
+        solar_hours = city_local_hours - (solar_noon_local - 12)
+        elevations = sun_elevation(lat, declination, solar_hours)
+        
+        # Mask for day only mode
+        if day_only:
+            elevations_plot = np.where(elevations > 0, elevations, np.nan)
+        else:
+            elevations_plot = elevations
+        
+        # Plot trajectory (x-axis is reference city's local time)
+        ax.plot(ref_hours_for_plot, elevations_plot, color=color, linewidth=2.5, 
+                label=f'{name}', zorder=3+i)
+        
+        # Fill daylight area (yellow)
+        ax.fill_between(ref_hours_for_plot, 0, elevations, where=(elevations > 0), 
+                        alpha=0.25, color='yellow', zorder=2)
+        
+        # Fill night area (dark blue) - only in night+day mode
+        if not day_only:
+            ax.fill_between(ref_hours_for_plot, 0, elevations, where=(elevations <= 0), 
+                            alpha=0.2, color='darkblue', zorder=2)
+        
+        # Find max elevation and solar noon in city's local time
+        mask_day = (city_local_hours >= 0) & (city_local_hours <= 24)
+        day_elevations = elevations[mask_day]
+        day_hours_city = city_local_hours[mask_day]
+        max_elev = np.max(day_elevations)
+        noon_idx = np.argmax(day_elevations)
+        solar_noon_city = day_hours_city[noon_idx]
+        
+        # Find sunrise/sunset in city's local time
+        above = day_elevations > 0
+        if np.any(above) and np.any(~above):
+            trans = np.diff(above.astype(int))
+            sr_idx = np.where(trans == 1)[0]
+            ss_idx = np.where(trans == -1)[0]
+            sunrise_city = day_hours_city[sr_idx[0] + 1] if len(sr_idx) > 0 else None
+            sunset_city = day_hours_city[ss_idx[0]] if len(ss_idx) > 0 else None
+        else:
+            sunrise_city = sunset_city = None
+        
+        # Get timezone abbreviation
+        tz_abbr = city_dt.strftime('%Z')
+        
+        # Add to info (showing city's local times)
+        info_lines.append(f'● {name} ({tz_abbr})')
+        info_lines.append(f'   Max: {max_elev:.1f}° at {int(solar_noon_city):02d}:{int((solar_noon_city%1)*60):02d}')
+        if sunrise_city and sunset_city:
+            info_lines.append(f'   ↑{int(sunrise_city):02d}:{int((sunrise_city%1)*60):02d}  ↓{int(sunset_city):02d}:{int((sunset_city%1)*60):02d}')
+        info_lines.append('')
+        
+        # Current sun marker
+        if is_today:
+            now_city = datetime.now(city_tz)
+            city_hour = now_city.hour + now_city.minute / 60.0
+            city_solar = city_hour - (solar_noon_local - 12)
+            city_elev = sun_elevation(lat, declination, city_solar)
+            
+            # Position on plot is in reference time
+            marker_ref_hour = city_hour - tz_offset
+            
+            if not day_only or city_elev > 0:
+                ax.scatter([marker_ref_hour], [city_elev], color=color, s=200, zorder=10+i,
+                           edgecolors='white', linewidths=2, marker='o')
+    
+    # Draw NOW line if today (at reference city's current time)
+    if is_today:
+        ax.axvline(x=current_hour_ref, color='gold', linestyle='-', linewidth=3, alpha=0.8, zorder=5)
+        time_str = now_in_ref.strftime('%H:%M:%S')
+        ref_tz_abbr = ref_dt.strftime('%Z')
+        y_pos = 85 if not day_only else 85
+        ax.annotate(f'NOW  {time_str} ({ref_tz_abbr})', xy=(current_hour_ref, y_pos),
+                    fontsize=12, ha='center', va='top', fontweight='bold',
+                    bbox=dict(boxstyle='round,pad=0.5', facecolor='gold', alpha=0.9, 
+                              edgecolor='darkorange', linewidth=2), zorder=20)
+    
+    # Configure axes - FIXED SCALE
+    ax.set_xlim(view_start, view_end)
+    if day_only:
+        ax.set_ylim(0, 90)
+    else:
+        ax.set_ylim(-90, 90)
+    
+    # X-axis ticks (reference city's local time)
+    ref_tz_abbr = ref_dt.strftime('%Z')
+    if is_today:
+        # Ticks every 2 hours, staying within view window
+        tick_start = int(np.ceil(view_start / 2)) * 2
+        tick_end = int(np.floor(view_end / 2)) * 2
+        ticks = list(range(tick_start, tick_end + 1, 2))
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([f'{int(h) % 24:02d}:00' for h in ticks], fontsize=11)
+        ax.set_xlabel(f'Local Time ({ref_tz_abbr}) - Live View', fontsize=13, fontweight='bold')
+    else:
+        ax.set_xticks(range(0, 25, 2))
+        ax.set_xticklabels([f'{h:02d}:00' for h in range(0, 25, 2)], fontsize=11)
+        ax.set_xlabel(f'Local Time ({ref_tz_abbr})', fontsize=13)
+    
+    ax.set_ylabel('Sun Elevation (degrees)', fontsize=13)
+    ax.tick_params(axis='y', labelsize=11)
     
     # Title
-    hemisphere = "N" if latitude >= 0 else "S"
-    lon_dir = "E" if longitude >= 0 else "W"
-    title = f'{city_name} ({abs(latitude):.2f}°{hemisphere}, {abs(longitude):.2f}°{lon_dir})\n{date.strftime("%B %d, %Y")}'
-    ax.set_title(title, fontsize=12, fontweight='bold')
+    title = f'Sun Trajectories - {date.strftime("%B %d, %Y")}'
+    if is_today:
+        title += ' - LIVE'
+    ax.set_title(title, fontsize=14, fontweight='bold')
     
     # Info text
-    info_lines = [
-        f'Timezone: {timezone}',
-        f'Solar Declination: {declination:.2f}°',
-        f'Max Elevation: {max_elevation:.2f}°',
-    ]
+    ax.text(0.02, 0.98, '\n'.join(info_lines), transform=ax.transAxes, fontsize=10,
+            verticalalignment='top', family='monospace',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.85))
     
-    if sunrise_hour is not None:
-        info_lines.append(f'Sunrise: {int(sunrise_hour):02d}:{int((sunrise_hour % 1) * 60):02d}')
-    if sunset_hour is not None:
-        info_lines.append(f'Sunset: {int(sunset_hour):02d}:{int((sunset_hour % 1) * 60):02d}')
-    if daylight_hours is not None and daylight_hours > 0:
-        info_lines.append(f'Daylight: {daylight_hours:.1f} hours')
-    elif daylight_hours == 24.0:
-        info_lines.append('Midnight Sun')
-    elif daylight_hours == 0.0:
-        info_lines.append('Polar Night')
-    
-    info_lines.append(f'Solar Noon: {int(actual_solar_noon):02d}:{int((actual_solar_noon % 1) * 60):02d}')
-    
-    if is_today and current_elevation is not None:
-        status = "above" if current_elevation > 0 else "below"
-        info_lines.append(f'Current: {current_elevation:.1f}° ({status} horizon)')
-    
-    ax.text(0.02, 0.98, '\n'.join(info_lines), transform=ax.transAxes, fontsize=9,
-            verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
-    
-    ax.legend(loc='upper right', fontsize=9)
+    ax.legend(loc='upper right', fontsize=10)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
+
+
+class CitySlot:
+    """Widget for a single city slot."""
+    
+    def __init__(self, parent, slot_num, color, on_change, on_remove):
+        self.slot_num = slot_num
+        self.color = color
+        self.on_change = on_change
+        self.on_remove = on_remove
+        self.data = {'enabled': False, 'lat': None, 'lon': None, 'tz': None, 'name': None}
+        
+        # Frame with colored left border
+        self.frame = ttk.Frame(parent)
+        self.frame.pack(fill=tk.X, pady=2)
+        
+        # Color indicator
+        self.color_label = tk.Label(self.frame, text='●', fg=color, font=('Arial', 14))
+        self.color_label.pack(side=tk.LEFT, padx=(0, 5))
+        
+        # Checkbox
+        self.enabled_var = tk.BooleanVar(value=False)
+        self.checkbox = ttk.Checkbutton(self.frame, text=f'City {slot_num}', 
+                                         variable=self.enabled_var, command=self._on_toggle)
+        self.checkbox.pack(side=tk.LEFT)
+        
+        # City name label
+        self.name_label = ttk.Label(self.frame, text='(empty)', foreground='gray', font=('Arial', 10))
+        self.name_label.pack(side=tk.LEFT, padx=(10, 0))
+        
+        # Remove button
+        self.remove_btn = ttk.Button(self.frame, text='✕', width=3, command=self._on_remove)
+        self.remove_btn.pack(side=tk.RIGHT, padx=(5, 0))
+        self.remove_btn.state(['disabled'])
+    
+    def _on_toggle(self):
+        self.data['enabled'] = self.enabled_var.get()
+        self.on_change()
+    
+    def _on_remove(self):
+        self.clear()
+        self.on_remove(self.slot_num)
+    
+    def set_city(self, lat, lon, tz, name):
+        """Assign a city to this slot."""
+        self.data = {'enabled': True, 'lat': lat, 'lon': lon, 'tz': tz, 'name': name}
+        self.enabled_var.set(True)
+        # Truncate name if too long
+        display_name = name if len(name) <= 30 else name[:27] + '...'
+        self.name_label.config(text=display_name, foreground='black')
+        self.remove_btn.state(['!disabled'])
+        self.on_change()
+    
+    def clear(self):
+        """Clear this slot."""
+        self.data = {'enabled': False, 'lat': None, 'lon': None, 'tz': None, 'name': None}
+        self.enabled_var.set(False)
+        self.name_label.config(text='(empty)', foreground='gray')
+        self.remove_btn.state(['disabled'])
+        self.on_change()
+    
+    def get_data(self):
+        return self.data.copy()
 
 
 class SunCalculatorApp:
@@ -253,7 +334,14 @@ class SunCalculatorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Sun Trajectory Calculator")
-        self.root.geometry("1100x750")
+        self.root.geometry("1300x850")
+        
+        # Configure styles
+        style = ttk.Style()
+        style.configure('TLabel', font=('Arial', 11))
+        style.configure('TButton', font=('Arial', 11, 'bold'))
+        style.configure('TCheckbutton', font=('Arial', 11))
+        style.configure('TLabelframe.Label', font=('Arial', 11, 'bold'))
         
         # Load cities
         self.cities = load_cities()
@@ -263,99 +351,85 @@ class SunCalculatorApp:
         main_frame = ttk.Frame(root, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
         
-        # Top section with inputs
+        # Top section
         top_frame = ttk.Frame(main_frame)
         top_frame.pack(fill=tk.X, pady=(0, 10))
         
-        # Left: Manual inputs
-        left_frame = ttk.LabelFrame(top_frame, text="Manual Input", padding="5")
+        # Left: City slots
+        left_frame = ttk.LabelFrame(top_frame, text="Cities to Compare", padding="8")
         left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         
-        # Latitude
-        lat_frame = ttk.Frame(left_frame)
-        lat_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(lat_frame, text="Latitude:", width=10).pack(side=tk.LEFT)
-        self.latitude_var = tk.StringVar(value="52.37")
-        self.latitude_entry = ttk.Entry(lat_frame, textvariable=self.latitude_var, width=10)
-        self.latitude_entry.pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Label(lat_frame, text="°", width=2).pack(side=tk.LEFT)
+        # City slots
+        self.city_slots = []
+        for i in range(5):
+            slot = CitySlot(left_frame, i+1, CITY_COLORS[i], self.update_plot, self.on_slot_remove)
+            self.city_slots.append(slot)
         
-        # Longitude
-        lon_frame = ttk.Frame(left_frame)
-        lon_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(lon_frame, text="Longitude:", width=10).pack(side=tk.LEFT)
-        self.longitude_var = tk.StringVar(value="4.90")
-        self.longitude_entry = ttk.Entry(lon_frame, textvariable=self.longitude_var, width=10)
-        self.longitude_entry.pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Label(lon_frame, text="°", width=2).pack(side=tk.LEFT)
-        
-        # Timezone
-        tz_frame = ttk.Frame(left_frame)
-        tz_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(tz_frame, text="Timezone:", width=10).pack(side=tk.LEFT)
-        self.timezone_var = tk.StringVar(value="Europe/Amsterdam")
-        self.timezone_entry = ttk.Entry(tz_frame, textvariable=self.timezone_var, width=20)
-        self.timezone_entry.pack(side=tk.LEFT)
-        
-        # Date
+        # Date frame
         date_frame = ttk.Frame(left_frame)
-        date_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(date_frame, text="Date:", width=10).pack(side=tk.LEFT)
+        date_frame.pack(fill=tk.X, pady=(10, 3))
+        ttk.Label(date_frame, text="Date:", width=8).pack(side=tk.LEFT)
         self.date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
-        self.date_entry = ttk.Entry(date_frame, textvariable=self.date_var, width=12)
+        self.date_entry = ttk.Entry(date_frame, textvariable=self.date_var, width=14, font=('Arial', 11))
         self.date_entry.pack(side=tk.LEFT)
+        self.date_entry.bind('<Return>', lambda e: self.update_plot())
         
-        # Plot button
-        self.plot_button = ttk.Button(left_frame, text="Plot Trajectory", command=self.update_plot)
-        self.plot_button.pack(pady=(10, 0))
+        # Day Only checkbox
+        options_frame = ttk.Frame(left_frame)
+        options_frame.pack(fill=tk.X, pady=(8, 3))
+        self.day_only_var = tk.BooleanVar(value=False)
+        self.day_only_check = ttk.Checkbutton(options_frame, text="Day Only (0-90°)", 
+                                               variable=self.day_only_var, command=self.update_plot)
+        self.day_only_check.pack(side=tk.LEFT)
         
-        # Right: City search
-        right_frame = ttk.LabelFrame(top_frame, text="City Search", padding="5")
-        right_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # Middle: City search
+        middle_frame = ttk.LabelFrame(top_frame, text="City Search (67,000+ cities)", padding="8")
+        middle_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         
         # Search bar
-        search_frame = ttk.Frame(right_frame)
+        search_frame = ttk.Frame(middle_frame)
         search_frame.pack(fill=tk.X, pady=(0, 5))
-        ttk.Label(search_frame, text="Search:").pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Label(search_frame, text="🔍 Search:").pack(side=tk.LEFT, padx=(0, 5))
         self.search_var = tk.StringVar()
         self.search_var.trace('w', self.filter_cities)
-        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=30)
+        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=30, font=('Arial', 11))
         self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         
-        # City listbox with scrollbar
-        list_frame = ttk.Frame(right_frame)
+        # City listbox
+        list_frame = ttk.Frame(middle_frame)
         list_frame.pack(fill=tk.BOTH, expand=True)
         
-        self.city_listbox = tk.Listbox(list_frame, height=6, font=('Consolas', 10))
+        self.city_listbox = tk.Listbox(list_frame, height=8, font=('Consolas', 11))
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.city_listbox.yview)
         self.city_listbox.configure(yscrollcommand=scrollbar.set)
-        
         self.city_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         
-        self.city_listbox.bind('<<ListboxSelect>>', self.on_city_select)
         self.city_listbox.bind('<Double-1>', self.on_city_double_click)
         
-        # Populate city list
+        # Add button
+        add_frame = ttk.Frame(middle_frame)
+        add_frame.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(add_frame, text="Double-click city to add to next empty slot", 
+                  font=('Arial', 10, 'italic'), foreground='gray').pack(side=tk.LEFT)
+        
         self.populate_city_list()
         
         # Create matplotlib figure
-        self.fig, self.ax = plt.subplots(figsize=(10, 5))
+        self.fig, self.ax = plt.subplots(figsize=(11, 5))
         self.canvas = FigureCanvasTkAgg(self.fig, master=main_frame)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         
-        # Bind Enter key
-        self.latitude_entry.bind('<Return>', lambda e: self.update_plot())
-        self.longitude_entry.bind('<Return>', lambda e: self.update_plot())
-        self.date_entry.bind('<Return>', lambda e: self.update_plot())
-        
         # Initial plot
         self.update_plot()
+        
+        # Auto-refresh
+        self.auto_refresh()
     
     def populate_city_list(self):
-        """Populate the city listbox with filtered cities."""
+        """Populate the city listbox."""
         self.city_listbox.delete(0, tk.END)
-        for city in self.filtered_cities:
+        for city in self.filtered_cities[:500]:  # Limit for performance
             state = city.get('state', '')
             if state:
                 display = f"{city['city']}, {state}, {city['country']}"
@@ -377,69 +451,70 @@ class SunCalculatorApp:
             self.filtered_cities = self.cities.copy()
         self.populate_city_list()
     
-    def on_city_select(self, event):
-        """Handle city selection (single click)."""
-        selection = self.city_listbox.curselection()
-        if selection:
-            idx = selection[0]
-            city = self.filtered_cities[idx]
-            self.latitude_var.set(f"{city['lat']:.4f}")
-            self.longitude_var.set(f"{city['lon']:.4f}")
-            self.timezone_var.set(city['tz'])
-    
     def on_city_double_click(self, event):
-        """Handle city double-click (select and plot)."""
-        self.on_city_select(event)
+        """Add city to next empty slot."""
+        selection = self.city_listbox.curselection()
+        if not selection:
+            return
+        
+        idx = selection[0]
+        city = self.filtered_cities[idx]
+        
+        # Build display name
+        state = city.get('state', '')
+        if state:
+            name = f"{city['city']}, {state}, {city['country']}"
+        else:
+            name = f"{city['city']}, {city['country']}"
+        
+        # Find first empty slot
+        for slot in self.city_slots:
+            if not slot.data.get('name'):
+                slot.set_city(city['lat'], city['lon'], city['tz'], name)
+                return
+        
+        # All slots full - replace last one
+        self.city_slots[-1].set_city(city['lat'], city['lon'], city['tz'], name)
+    
+    def on_slot_remove(self, slot_num):
+        """Handle slot removal."""
         self.update_plot()
     
-    def update_plot(self):
-        """Update the plot with current input values."""
+    def auto_refresh(self):
+        """Auto-refresh for live view."""
         try:
-            latitude = float(self.latitude_var.get())
-            if not -90 <= latitude <= 90:
-                messagebox.showerror("Error", "Latitude must be between -90 and 90 degrees.")
-                return
-            
-            longitude = float(self.longitude_var.get())
-            if not -180 <= longitude <= 180:
-                messagebox.showerror("Error", "Longitude must be between -180 and 180 degrees.")
-                return
-            
-            timezone = self.timezone_var.get().strip()
-            try:
-                ZoneInfo(timezone)
-            except Exception:
-                messagebox.showerror("Error", f"Invalid timezone: {timezone}")
-                return
-            
             date_str = self.date_var.get().strip()
-            try:
-                date = datetime.strptime(date_str, "%Y-%m-%d")
-            except ValueError:
-                messagebox.showerror("Error", "Date must be in YYYY-MM-DD format.")
-                return
+            date = datetime.strptime(date_str, "%Y-%m-%d")
             
-            # Determine city name for display
-            city_name = "Custom Location"
-            for city in self.cities:
-                if (abs(city['lat'] - latitude) < 0.01 and 
-                    abs(city['lon'] - longitude) < 0.01):
-                    state = city.get('state', '')
-                    if state:
-                        city_name = f"{city['city']}, {state}, {city['country']}"
-                    else:
-                        city_name = f"{city['city']}, {city['country']}"
-                    break
-            
-            plot_sun_trajectory(latitude, longitude, timezone, date, city_name, self.fig, self.ax)
-            self.canvas.draw()
-            
-        except ValueError as e:
-            messagebox.showerror("Error", f"Invalid input: {e}")
+            # Check if any city is enabled and if today
+            enabled = [s for s in self.city_slots if s.data.get('enabled') and s.data.get('tz')]
+            if enabled:
+                tz = ZoneInfo(enabled[0].data['tz'])
+                now = datetime.now(tz)
+                is_today = (date.year == now.year and date.month == now.month and date.day == now.day)
+                if is_today:
+                    self.update_plot()
+        except Exception:
+            pass
+        
+        self.root.after(1000, self.auto_refresh)
+    
+    def update_plot(self):
+        """Update the plot with all enabled cities."""
+        try:
+            date_str = self.date_var.get().strip()
+            date = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return
+        
+        city_data = [slot.get_data() for slot in self.city_slots]
+        day_only = self.day_only_var.get()
+        
+        plot_multi_city(city_data, date, self.fig, self.ax, day_only)
+        self.canvas.draw()
 
 
 def main():
-    """Main function to run the sun trajectory calculator."""
     root = tk.Tk()
     app = SunCalculatorApp(root)
     root.mainloop()
